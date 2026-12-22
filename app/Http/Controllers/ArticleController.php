@@ -8,6 +8,7 @@ use App\Models\Like;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\View\View;
@@ -67,11 +68,12 @@ class ArticleController extends Controller
             ->loadExists(['likes as liked_by_me' => fn ($query) => $query->where('user_id', auth()->id())]);
 
         return $this->page('article', [
-            'article' => $this->articleCard($article) + [
+            'article' => array_merge($this->articleCard($article), [
+                'excerpt' => $article->excerpt,
                 'body' => $article->body,
                 'status' => $article->status,
                 'published_label' => $article->published_at?->format('d/m/Y'),
-            ],
+            ]),
             'comments' => $article->comments->map(fn (Comment $comment) => [
                 'id' => $comment->id,
                 'body' => $comment->body,
@@ -91,7 +93,14 @@ class ArticleController extends Controller
     public function create(): View
     {
         return $this->page('editor', [
-            'article' => ['title' => '', 'excerpt' => '', 'body' => '', 'status' => 'draft'],
+            'article' => [
+                'title' => '',
+                'excerpt' => '',
+                'body' => '',
+                'status' => 'draft',
+                'image_url' => null,
+                'external_image_url' => '',
+            ],
             'form_action' => route('articles.store'),
             'form_method' => 'POST',
             'back_url' => route('mine'),
@@ -103,8 +112,16 @@ class ArticleController extends Controller
     public function store(Request $request): RedirectResponse
     {
         $data = $this->validatedArticle($request);
+        $externalImageUrl = trim((string) ($data['external_image_url'] ?? ''));
+        unset($data['image'], $data['external_image_url'], $data['remove_image']);
         $data['slug'] = $this->uniqueSlug($data['title']);
         $data['published_at'] = $data['status'] === 'published' ? now() : null;
+
+        if ($request->hasFile('image')) {
+            $data['image_path'] = $request->file('image')->store('articles', 'public');
+        } elseif ($externalImageUrl !== '') {
+            $data['image_path'] = $externalImageUrl;
+        }
 
         $article = auth()->user()->articles()->create($data);
 
@@ -114,9 +131,16 @@ class ArticleController extends Controller
     public function edit(Article $article): View
     {
         $this->authorizeOwner($article);
+        $isExternalUrl = Str::startsWith((string) $article->image_path, ['http://', 'https://']);
 
         return $this->page('editor', [
-            'article' => $article->only(['id', 'title', 'excerpt', 'body', 'status']),
+            'article' => array_merge(
+                $article->only(['id', 'title', 'excerpt', 'body', 'status']),
+                [
+                    'image_url' => $article->imageUrl(),
+                    'external_image_url' => $isExternalUrl ? $article->image_path : '',
+                ],
+            ),
             'form_action' => route('articles.update', $article),
             'form_method' => 'PUT',
             'back_url' => route('mine'),
@@ -129,6 +153,9 @@ class ArticleController extends Controller
     {
         $this->authorizeOwner($article);
         $data = $this->validatedArticle($request);
+        $removeImage = $request->boolean('remove_image');
+        $externalImageUrl = trim((string) ($data['external_image_url'] ?? ''));
+        unset($data['image'], $data['external_image_url'], $data['remove_image']);
 
         if ($data['title'] !== $article->title) {
             $data['slug'] = $this->uniqueSlug($data['title'], $article->id);
@@ -138,6 +165,17 @@ class ArticleController extends Controller
             ? ($article->published_at ?? now())
             : null;
 
+        if ($request->hasFile('image')) {
+            $this->deleteStoredImage($article->image_path);
+            $data['image_path'] = $request->file('image')->store('articles', 'public');
+        } elseif ($externalImageUrl !== '') {
+            $this->deleteStoredImage($article->image_path);
+            $data['image_path'] = $externalImageUrl;
+        } elseif ($removeImage && $article->image_path) {
+            $this->deleteStoredImage($article->image_path);
+            $data['image_path'] = null;
+        }
+
         $article->update($data);
 
         return redirect()->route('articles.show', $article)->with('status', 'Tes modifications ont été enregistrées.');
@@ -146,6 +184,7 @@ class ArticleController extends Controller
     public function destroy(Article $article): RedirectResponse
     {
         $this->authorizeOwner($article);
+        $this->deleteStoredImage($article->image_path);
         $article->delete();
 
         return redirect()->route('mine')->with('status', 'L’article a été supprimé.');
@@ -228,7 +267,21 @@ class ArticleController extends Controller
             'excerpt' => ['nullable', 'string', 'max:500'],
             'body' => ['required', 'string', 'min:20'],
             'status' => ['required', Rule::in(['draft', 'published'])],
+            'image' => ['nullable', 'image'],
+            'external_image_url' => ['nullable', 'url', 'max:2048'],
+            'remove_image' => ['nullable', 'boolean'],
+        ], [
+            'image.uploaded' => 'Le serveur PHP limite l’envoi direct à 2 Mo maximum. Choisis un fichier plus léger ou colle le lien URL d’une image.',
+            'image.image' => 'Le fichier sélectionné doit être une image.',
+            'external_image_url.url' => 'Le lien de l’image doit être une URL valide (ex. https://...).',
         ]);
+    }
+
+    private function deleteStoredImage(?string $imagePath): void
+    {
+        if ($imagePath && ! Str::startsWith($imagePath, ['http://', 'https://', '/'])) {
+            Storage::disk('public')->delete($imagePath);
+        }
     }
 
     private function uniqueSlug(string $title, ?int $ignoreId = null): string
@@ -260,6 +313,7 @@ class ArticleController extends Controller
             'edit_url' => route('articles.edit', $article),
             'delete_url' => route('articles.destroy', $article),
             'like_url' => route('articles.like', $article),
+            'image_url' => $article->imageUrl(),
             'excerpt' => $article->excerpt ?: Str::limit(strip_tags($article->body), 180),
             'author' => $article->author?->name ?? auth()->user()->name,
             'date' => $article->published_at?->format('d/m/Y') ?? $article->created_at->format('d/m/Y'),
